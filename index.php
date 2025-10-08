@@ -11,7 +11,7 @@ $error = '';
 if ($_POST) {
     $username = trim($_POST['username']);
     $password = trim($_POST['password']);
-    
+
     if (empty($username) || empty($password)) {
         $error = 'Please enter both username and password.';
     } else {
@@ -19,22 +19,22 @@ if ($_POST) {
         $db->query('SELECT * FROM users WHERE username = :username AND password = MD5(:password) AND status = "active"');
         $db->bind(':username', $username);
         $db->bind(':password', $password);
-        
+
         $user = $db->single();
-        
+
         if ($user) {
             $_SESSION['user_id'] = $user['user_id'];
             $_SESSION['username'] = $user['username'];
             $_SESSION['full_name'] = $user['full_name'];
             $_SESSION['role'] = $user['role'];
-            
+
             // Log successful login
             logActivity('login', "User logged in successfully", 'users', $user['user_id'], null, null, $user['user_id']);
-            
+
             redirect('dashboard.php');
         } else {
             $error = 'Invalid username or password.';
-            
+
             // Log failed login attempt
             logActivity('login_failed', "Failed login attempt for username: $username", 'users', null, null, array('username' => $username));
         }
@@ -60,7 +60,7 @@ if ($_POST) {
     align-items: center;
 }
 
-        
+
         .login-container {
             max-width: 400px;
             margin: 0 auto;
@@ -116,7 +116,7 @@ if ($_POST) {
                             <i class="fas fa-exclamation-triangle"></i> <?php echo $error; ?>
                         </div>
                     <?php endif; ?>
-                    
+
                     <form method="POST">
                         <div class="mb-3">
                             <label class="form-label">Username</label>
@@ -125,7 +125,7 @@ if ($_POST) {
                                 <input type="text" class="form-control" name="username" required>
                             </div>
                         </div>
-                        
+
                         <div class="mb-4">
                             <label class="form-label">Password</label>
                             <div class="input-group">
@@ -133,7 +133,7 @@ if ($_POST) {
                                 <input type="password" class="form-control" name="password" required>
                             </div>
                         </div>
-                        
+
                         <button type="submit" class="btn btn-primary btn-login">
                             <i class="fas fa-sign-in-alt"></i> Login
                         </button>

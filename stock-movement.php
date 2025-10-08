@@ -4,101 +4,172 @@ require_once 'includes/header.php';
 
 // Handle stock movement
 if ($_POST) {
+    $db = new Database();
+    $errors = array();
+
+    // Sanitize and get POST data
     $spec_id = $_POST['spec_id'];
     $movement_type = $_POST['movement_type'];
-    $quantity = $_POST['quantity'];
+    $quantity = (int)$_POST['quantity'];
     $reason = trim($_POST['reason']);
     $reference_number = trim($_POST['reference_number']);
-    
-    $errors = array();
-    
+    $unit_cost = isset($_POST['unit_cost']) ? $_POST['unit_cost'] : null;
+    $purchase_date = isset($_POST['purchase_date']) ? $_POST['purchase_date'] : null;
+    $expiration_date = !empty($_POST['expiration_date']) ? $_POST['expiration_date'] : null;
+
+    // --- Validation ---
     if (empty($spec_id)) $errors[] = 'Please select a product specification';
     if (empty($movement_type)) $errors[] = 'Please select movement type';
-    if (!is_numeric($quantity) || $quantity <= 0) $errors[] = 'Valid quantity is required';
+    if ($quantity <= 0) $errors[] = 'Valid quantity is required';
     if (empty($reason)) $errors[] = 'Reason is required';
-    
-    // Get current stock and product info before changes
-    if (empty($errors)) {
-        $db = new Database();
-        $db->query('
-            SELECT ps.current_stock, ps.specification_name, p.product_name, p.product_id
-            FROM product_specifications ps
-            JOIN products p ON ps.product_id = p.product_id
-            WHERE ps.spec_id = :spec_id
-        ');
-        $db->bind(':spec_id', $spec_id);
-        $spec_info = $db->single();
-        $old_stock = $spec_info['current_stock'];
-        
-        // Check if we have enough stock for 'out' movement
-        if ($movement_type == 'out' && $quantity > $old_stock) {
-            $errors[] = 'Insufficient stock. Current stock: ' . $old_stock;
-        }
+
+    if ($movement_type == 'in') {
+        if (!is_numeric($unit_cost) || $unit_cost <= 0) $errors[] = 'Valid unit cost is required for stock in';
+        if (empty($purchase_date)) $errors[] = 'Purchase date is required for stock in';
     }
-    
+
+    // Get current total stock for the specification for validation and logging
+    $db->query('SELECT SUM(quantity_remaining) as total_stock FROM product_batches WHERE spec_id = :spec_id');
+    $db->bind(':spec_id', $spec_id);
+    $current_total_stock = $db->single()['total_stock'] ?: 0;
+
+    // Check if we have enough stock for 'out' movement
+    if ($movement_type == 'out' && $quantity > $current_total_stock) {
+        $errors[] = 'Insufficient stock. Current available stock: ' . $current_total_stock;
+    }
+
     if (empty($errors)) {
         try {
-            // Insert stock movement
-            $db->query('
-                INSERT INTO stock_movements (product_id, spec_id, movement_type, quantity, reference_number, reason, user_id) 
-                VALUES (:product_id, :spec_id, :movement_type, :quantity, :reference_number, :reason, :user_id)
-            ');
-            $db->bind(':product_id', $spec_info['product_id']);
+            $db->beginTransaction();
+
+            $db->query('SELECT p.product_id, p.product_name, ps.specification_name FROM product_specifications ps JOIN products p ON ps.product_id = p.product_id WHERE ps.spec_id = :spec_id');
             $db->bind(':spec_id', $spec_id);
-            $db->bind(':movement_type', $movement_type);
-            $db->bind(':quantity', $quantity);
-            $db->bind(':reference_number', $reference_number);
-            $db->bind(':reason', $reason);
-            $db->bind(':user_id', $_SESSION['user_id']);
-            $db->execute();
-            
-            // Update specification stock
-            $stock_change = ($movement_type == 'in') ? $quantity : -$quantity;
-            $new_stock = $old_stock + $stock_change;
-            
+            $product_info = $db->single();
+            $product_id = $product_info['product_id'];
+
+            if ($movement_type == 'in') {
+                // --- STOCK IN: CREATE A NEW BATCH ---
+                $db->query('SELECT COALESCE(MAX(batch_no), 0) + 1 as next_batch_no FROM product_batches WHERE spec_id = :spec_id');
+                $db->bind(':spec_id', $spec_id);
+                $next_batch_no = $db->single()['next_batch_no'];
+
+                $db->query('
+                    INSERT INTO product_batches (spec_id, batch_no, quantity_received, quantity_remaining, unit_cost, purchase_date, expiration_date, created_by)
+                    VALUES (:spec_id, :batch_no, :quantity, :quantity, :unit_cost, :purchase_date, :expiration_date, :user_id)
+                ');
+                $db->bind(':spec_id', $spec_id);
+                $db->bind(':batch_no', $next_batch_no);
+                $db->bind(':quantity', $quantity);
+                $db->bind(':unit_cost', $unit_cost);
+                $db->bind(':purchase_date', $purchase_date);
+                $db->bind(':expiration_date', $expiration_date);
+                $db->bind(':user_id', $_SESSION['user_id']);
+                $db->execute();
+
+                $batch_id = $db->lastInsertId();
+
+                $db->query('
+                    INSERT INTO stock_movements (product_id, spec_id, batch_id, movement_type, quantity, reference_number, reason, user_id)
+                    VALUES (:product_id, :spec_id, :batch_id, "in", :quantity, :reference_number, :reason, :user_id)
+                ');
+                $db->bind(':product_id', $product_id);
+                $db->bind(':spec_id', $spec_id);
+                $db->bind(':batch_id', $batch_id);
+                $db->bind(':quantity', $quantity);
+                $db->bind(':reference_number', $reference_number);
+                $db->bind(':reason', $reason);
+                $db->bind(':user_id', $_SESSION['user_id']);
+                $db->execute();
+
+            } else { // movement_type == 'out'
+                // --- STOCK OUT: FIFO LOGIC ---
+                $db->query('
+                    SELECT batch_id, quantity_remaining
+                    FROM product_batches
+                    WHERE spec_id = :spec_id AND quantity_remaining > 0
+                    ORDER BY purchase_date ASC, batch_id ASC FOR UPDATE
+                ');
+                $db->bind(':spec_id', $spec_id);
+                $batches = $db->resultset();
+
+                $quantity_to_deduct = $quantity;
+                foreach ($batches as $batch) {
+                    if ($quantity_to_deduct <= 0) break;
+
+                    $deduct_from_this_batch = min($quantity_to_deduct, $batch['quantity_remaining']);
+
+                    $db->query('UPDATE product_batches SET quantity_remaining = quantity_remaining - :deducted_quantity WHERE batch_id = :batch_id');
+                    $db->bind(':deducted_quantity', $deduct_from_this_batch);
+                    $db->bind(':batch_id', $batch['batch_id']);
+                    $db->execute();
+
+                    $db->query('
+                        INSERT INTO stock_movements (product_id, spec_id, batch_id, movement_type, quantity, reference_number, reason, user_id)
+                        VALUES (:product_id, :spec_id, :batch_id, "out", :quantity, :reference_number, :reason, :user_id)
+                    ');
+                    $db->bind(':product_id', $product_id);
+                    $db->bind(':spec_id', $spec_id);
+                    $db->bind(':batch_id', $batch['batch_id']);
+                    $db->bind(':quantity', $deduct_from_this_batch);
+                    $db->bind(':reference_number', $reference_number);
+                    $db->bind(':reason', $reason);
+                    $db->bind(':user_id', $_SESSION['user_id']);
+                    $db->execute();
+
+                    $quantity_to_deduct -= $deduct_from_this_batch;
+                }
+            }
+
+            // Update the compatibility column in product_specifications
+            $db->query('SELECT SUM(quantity_remaining) as total_stock FROM product_batches WHERE spec_id = :spec_id');
+            $db->bind(':spec_id', $spec_id);
+            $new_total_stock = $db->single()['total_stock'] ?: 0;
+
             $db->query('UPDATE product_specifications SET current_stock = :new_stock WHERE spec_id = :spec_id');
-            $db->bind(':new_stock', $new_stock);
+            $db->bind(':new_stock', $new_total_stock);
             $db->bind(':spec_id', $spec_id);
             $db->execute();
-            
-            // Log activity
-$movement_desc = 'Stock ' . $movement_type . ' for ' . $spec_info['product_name'] . ' - ' . $spec_info['specification_name'] . ': ' . $quantity . ' units - ' . $reason;
-logActivity('stock_movement', $movement_desc, 'stock_movements', null, 
-    array('old_stock' => $old_stock), 
-    array('new_stock' => $new_stock)
-);
 
-// ADDED: Check and send email notification for specification stock change
-if (file_exists('includes/email-notifications.php')) {
-    require_once 'includes/email-notifications.php';
-    checkAndNotifyStockChange($spec_id, $old_stock, $new_stock);
-}
+            $db->commit();
 
-$_SESSION['success'] = 'Stock movement recorded successfully!';
-redirect('stock-movement.php');
-            
+            // Log activity and send notifications
+            $movement_desc = 'Stock ' . $movement_type . ' for ' . $product_info['product_name'] . ' - ' . $product_info['specification_name'] . ': ' . $quantity . ' units - ' . $reason;
+            logActivity('stock_movement', $movement_desc, 'stock_movements', null,
+                array('old_stock' => $current_total_stock),
+                array('new_stock' => $new_total_stock)
+            );
+
+            if (file_exists('includes/email-notifications.php')) {
+                require_once 'includes/email-notifications.php';
+                checkAndNotifyStockChange($spec_id, $current_total_stock, $new_total_stock);
+            }
+
+            $_SESSION['success'] = 'Stock movement recorded successfully!';
+            redirect('stock-movement.php');
+
         } catch (Exception $e) {
+            $db->rollBack();
             $errors[] = 'Failed to record stock movement: ' . $e->getMessage();
         }
     }
 }
 
-// Get products with specifications
+// Get products with specifications for the dropdown
 $db = new Database();
 $db->query('
-    SELECT p.product_id, p.product_code, p.product_name, ps.spec_id, ps.specification_name, 
+    SELECT p.product_id, p.product_code, p.product_name, ps.spec_id, ps.specification_name,
            ps.current_stock, ps.unit,
            CONCAT(p.product_name, " - ", ps.specification_name) as display_name
-    FROM products p 
+    FROM products p
     INNER JOIN product_specifications ps ON p.product_id = ps.product_id
     WHERE p.status = "active" AND ps.status = "active"
     ORDER BY p.product_name, ps.specification_name
 ');
 $products_with_specs = $db->resultset();
 
-// Get recent stock movements
+// Get recent stock movements for display
 $db->query('
-    SELECT sm.*, p.product_name, p.product_code, ps.specification_name, u.full_name 
+    SELECT sm.*, p.product_name, p.product_code, ps.specification_name, u.full_name
     FROM stock_movements sm
     JOIN products p ON sm.product_id = p.product_id
     LEFT JOIN product_specifications ps ON sm.spec_id = ps.spec_id
@@ -204,7 +275,7 @@ $recent_movements = $db->resultset();
                         <select class="form-control" name="spec_id" id="specSelect" required>
                             <option value="">Select Product Specification</option>
                             <?php foreach ($products_with_specs as $item): ?>
-                                <option value="<?php echo $item['spec_id']; ?>" 
+                                <option value="<?php echo $item['spec_id']; ?>"
                                         data-stock="<?php echo $item['current_stock']; ?>"
                                         data-unit="<?php echo $item['unit']; ?>">
                                     <?php echo $item['display_name']; ?> (<?php echo $item['product_code']; ?>) - Current: <?php echo $item['current_stock']; ?> <?php echo $item['unit']; ?>
@@ -212,28 +283,58 @@ $recent_movements = $db->resultset();
                             <?php endforeach; ?>
                         </select>
                     </div>
-                    
-                   
-                    
+
                     <div class="mb-3">
                         <label class="form-label">Movement Type *</label>
-                        <select class="form-control" name="movement_type" required>
+                        <select class="form-control" name="movement_type" id="movementTypeSelect" required>
                             <option value="">Select Type</option>
                             <option value="in">Stock In</option>
                             <option value="out">Stock Out</option>
                         </select>
                     </div>
-                    
+
+                    <!-- Batch details for Stock In -->
+                    <div id="stockInDetails" style="display: none;">
+                        <hr>
+                        <h6 class="mb-3 text-primary"><i class="fas fa-boxes"></i> New Batch Details</h6>
+                        <div class="row">
+                            <div class="col-md-6">
+                                <div class="mb-3">
+                                    <label class="form-label">Unit Cost *</label>
+                                    <div class="input-group">
+                                        <span class="input-group-text">₱</span>
+                                        <input type="number" step="0.01" class="form-control" name="unit_cost">
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="col-md-6">
+                                <div class="mb-3">
+                                    <label class="form-label">Purchase Date *</label>
+                                    <input type="date" class="form-control" name="purchase_date" value="<?php echo date('Y-m-d'); ?>">
+                                </div>
+                            </div>
+                        </div>
+                        <div class="row">
+                            <div class="col-md-6">
+                                <div class="mb-3">
+                                    <label class="form-label">Expiration Date</label>
+                                    <input type="date" class="form-control" name="expiration_date">
+                                </div>
+                            </div>
+                        </div>
+                        <hr>
+                    </div>
+
                     <div class="mb-3">
                         <label class="form-label">Quantity *</label>
                         <input type="number" class="form-control" name="quantity" min="1" required>
                     </div>
-                    
+
                     <div class="mb-3">
                         <label class="form-label">Reference Number</label>
                         <input type="text" class="form-control" name="reference_number" placeholder="PO #, DO #, etc.">
                     </div>
-                    
+
                     <div class="mb-3">
                         <label class="form-label">Reason *</label>
                         <textarea class="form-control" name="reason" rows="3" required placeholder="Reason for stock movement"></textarea>
@@ -254,27 +355,29 @@ $recent_movements = $db->resultset();
 
 <script>
 document.addEventListener('DOMContentLoaded', function() {
-    if (typeof $ !== 'undefined') {
+    if (typeof $ !== 'undefined' && $.fn.DataTable) {
         $('#movementsTable').DataTable({
             responsive: true,
-            pageLength: 25,
-            order: 
+            pageLength: 10,
+            order: [[0, 'desc']]
         });
     }
-});
 
-document.getElementById('specSelect').addEventListener('change', function() {
-    var selectedOption = this.options[this.selectedIndex];
-    var currentStock = selectedOption.getAttribute('data-stock');
-    var unit = selectedOption.getAttribute('data-unit');
-    
-    if (currentStock && unit) {
-        document.getElementById('currentStock').value = currentStock + ' ' + unit;
-    } else {
-        document.getElementById('currentStock').value = '';
-    }
+    const movementTypeSelect = document.getElementById('movementTypeSelect');
+    const stockInDetails = document.getElementById('stockInDetails');
+    const unitCostInput = stockInDetails.querySelector('input[name="unit_cost"]');
+    const purchaseDateInput = stockInDetails.querySelector('input[name="purchase_date"]');
+
+    movementTypeSelect.addEventListener('change', function() {
+        if (this.value === 'in') {
+            stockInDetails.style.display = 'block';
+            unitCostInput.setAttribute('required', 'required');
+            purchaseDateInput.setAttribute('required', 'required');
+        } else {
+            stockInDetails.style.display = 'none';
+            unitCostInput.removeAttribute('required');
+            purchaseDateInput.removeAttribute('required');
+        }
+    });
 });
 </script>
-</document>
-
-<?php require_once 'includes/footer.php'; ?>

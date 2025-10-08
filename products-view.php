@@ -13,10 +13,10 @@ if (!$product_id) {
 // Get product details
 $db = new Database();
 $db->query('
-    SELECT p.*, c.category_name, s.supplier_name 
-    FROM products p 
-    LEFT JOIN categories c ON p.category_id = c.category_id 
-    LEFT JOIN suppliers s ON p.supplier_id = s.supplier_id 
+    SELECT p.*, c.category_name, s.supplier_name
+    FROM products p
+    LEFT JOIN categories c ON p.category_id = c.category_id
+    LEFT JOIN suppliers s ON p.supplier_id = s.supplier_id
     WHERE p.product_id = :product_id
 ');
 $db->bind(':product_id', $product_id);
@@ -32,9 +32,26 @@ $db->query('SELECT * FROM product_specifications WHERE product_id = :product_id 
 $db->bind(':product_id', $product_id);
 $specifications = $db->resultset();
 
+// Get all batches for all specifications of this product
+$db->query('
+    SELECT pb.*
+    FROM product_batches pb
+    JOIN product_specifications ps ON pb.spec_id = ps.spec_id
+    WHERE ps.product_id = :product_id
+    ORDER BY ps.spec_id, pb.purchase_date ASC
+');
+$db->bind(':product_id', $product_id);
+$all_batches_raw = $db->resultset();
+
+// Group batches by spec_id
+$batches_by_spec = [];
+foreach ($all_batches_raw as $batch) {
+    $batches_by_spec[$batch['spec_id']][] = $batch;
+}
+
 // Get recent stock movements
 $db->query('
-    SELECT sm.*, ps.specification_name, u.full_name 
+    SELECT sm.*, ps.specification_name, u.full_name
     FROM stock_movements sm
     JOIN users u ON sm.user_id = u.user_id
     LEFT JOIN product_specifications ps ON sm.spec_id = ps.spec_id
@@ -48,7 +65,7 @@ $movements = $db->resultset();
 // Get tax rate from settings
 $tax_rate = getSystemSetting('tax_rate', 12.0);
 
-// Calculate totals from specifications
+// Calculate totals from batches
 $total_stock = 0;
 $total_inventory_value = 0;
 $total_potential_revenue = 0;
@@ -56,13 +73,20 @@ $low_stock_count = 0;
 $out_of_stock_count = 0;
 
 foreach ($specifications as $spec) {
-    $total_stock += $spec['current_stock'];
-    $total_inventory_value += ($spec['current_stock'] * $spec['cost_price']);
-    $total_potential_revenue += ($spec['current_stock'] * $spec['selling_price']);
-    
-    if ($spec['current_stock'] == 0) {
+    $spec_stock = 0;
+    if (isset($batches_by_spec[$spec['spec_id']])) {
+        foreach ($batches_by_spec[$spec['spec_id']] as $batch) {
+            $spec_stock += $batch['quantity_remaining'];
+            $total_inventory_value += ($batch['quantity_remaining'] * $batch['unit_cost']);
+        }
+    }
+
+    $total_stock += $spec_stock;
+    $total_potential_revenue += ($spec_stock * $spec['selling_price']);
+
+    if ($spec_stock == 0) {
         $out_of_stock_count++;
-    } elseif ($spec['current_stock'] <= $spec['min_stock_level']) {
+    } elseif ($spec_stock <= $spec['min_stock_level']) {
         $low_stock_count++;
     }
 }
@@ -157,11 +181,11 @@ foreach ($specifications as $spec) {
                     <div class="col-md-6">
                         <table class="table table-borderless">
                             <tr>
-                                <td><strong>Inventory Value:</strong></td>
+                                <td><strong>Inventory Value (Cost):</strong></td>
                                 <td class="text-info fw-bold"><?php echo formatCurrency($total_inventory_value); ?></td>
                             </tr>
                             <tr>
-                                <td><strong>Potential Revenue:</strong></td>
+                                <td><strong>Potential Revenue (Sell):</strong></td>
                                 <td class="text-success fw-bold"><?php echo formatCurrency($total_potential_revenue); ?></td>
                             </tr>
                             <tr>
@@ -200,16 +224,16 @@ foreach ($specifications as $spec) {
     </div>
 </div>
 
-<!-- Product Specifications Details -->
+<!-- Product Specifications Details with Batches -->
 <?php if (!empty($specifications)): ?>
 <div class="card mt-4">
     <div class="card-header">
-        <h5 class="mb-0"><i class="fas fa-cog"></i> Product Specifications</h5>
+        <h5 class="mb-0"><i class="fas fa-cog"></i> Product Specifications & Batches</h5>
     </div>
     <div class="card-body">
         <div class="table-responsive">
             <table class="table table-hover">
-                <thead>
+                <thead class="table-light">
                     <tr>
                         <th>Specification</th>
                         <th>Cost Price</th>
@@ -217,64 +241,77 @@ foreach ($specifications as $spec) {
                         <th>Profit Margin</th>
                         <th>Current Stock</th>
                         <th>Min Level</th>
-                        <th>Unit</th>
                         <th>Status</th>
+                        <th></th>
                     </tr>
                 </thead>
                 <tbody>
                     <?php foreach ($specifications as $spec): ?>
                     <?php
-                    // Calculate profit margin
-                    $profit_margin = 0;
-                    if ($spec['cost_price'] > 0) {
-                        $profit_margin = (($spec['selling_price'] - $spec['cost_price']) / $spec['cost_price']) * 100;
-                    }
-                    
-                    // Determine margin quality
-                    $margin_class = 'danger';
-                    $margin_text = 'Poor';
-                    $margin_icon = 'fas fa-arrow-down';
-                    
-                    if ($profit_margin >= ($tax_rate + 13)) {
-                        $margin_class = 'success';
-                        $margin_text = 'Good';
-                        $margin_icon = 'fas fa-arrow-up';
-                    } elseif ($profit_margin >= ($tax_rate + 3)) {
-                        $margin_class = 'warning';
-                        $margin_text = 'Fair';
-                        $margin_icon = 'fas fa-minus';
-                    }
-                    
-                    // Stock status
-                    $stock_class = 'success';
-                    $stock_status = 'Good Stock';
-                    if ($spec['current_stock'] == 0) {
-                        $stock_class = 'danger';
-                        $stock_status = 'Out of Stock';
-                    } elseif ($spec['current_stock'] <= $spec['min_stock_level']) {
-                        $stock_class = 'warning';
-                        $stock_status = 'Low Stock';
-                    }
+                        $spec_batches = isset($batches_by_spec[$spec['spec_id']]) ? $batches_by_spec[$spec['spec_id']] : [];
+                        $spec_stock = 0;
+                        foreach ($spec_batches as $batch) {
+                            $spec_stock += $batch['quantity_remaining'];
+                        }
+
+                        $profit_margin = 0;
+                        if ($spec['cost_price'] > 0) {
+                            $profit_margin = (($spec['selling_price'] - $spec['cost_price']) / $spec['cost_price']) * 100;
+                        }
+
+                        $stock_class = 'success';
+                        $stock_status = 'In Stock';
+                        if ($spec_stock == 0) {
+                            $stock_class = 'danger';
+                            $stock_status = 'Out of Stock';
+                        } elseif ($spec_stock <= $spec['min_stock_level']) {
+                            $stock_class = 'warning';
+                            $stock_status = 'Low Stock';
+                        }
                     ?>
-                    <tr>
+                    <tr class="spec-row" data-bs-toggle="collapse" data-bs-target="#batches-for-spec-<?php echo $spec['spec_id']; ?>" aria-expanded="false" aria-controls="batches-for-spec-<?php echo $spec['spec_id']; ?>">
                         <td><strong><?php echo htmlspecialchars($spec['specification_name']); ?></strong></td>
                         <td><?php echo formatCurrency($spec['cost_price']); ?></td>
                         <td><?php echo formatCurrency($spec['selling_price']); ?></td>
-                        <td>
-                            <span class="badge bg-<?php echo $margin_class; ?>" 
-                                  title="<?php echo $margin_text; ?> margin">
-                                <i class="<?php echo $margin_icon; ?>"></i> <?php echo number_format($profit_margin, 1); ?>%
-                            </span>
-                        </td>
-                        <td>
-                            <span class="badge bg-<?php echo $stock_class; ?> fs-6">
-                                <?php echo $spec['current_stock']; ?> <?php echo $spec['unit']; ?>
-                            </span>
-                        </td>
+                        <td><span class="badge bg-<?php echo $profit_margin > 50 ? 'success' : ($profit_margin > 20 ? 'warning' : 'danger'); ?>"><?php echo number_format($profit_margin, 1); ?>%</span></td>
+                        <td><span class="badge bg-<?php echo $stock_class; ?> fs-6"><?php echo $spec_stock; ?> <?php echo $spec['unit']; ?></span></td>
                         <td><?php echo $spec['min_stock_level']; ?> <?php echo $spec['unit']; ?></td>
-                        <td><?php echo $spec['unit']; ?></td>
-                        <td>
-                            <span class="badge bg-<?php echo $stock_class; ?>"><?php echo $stock_status; ?></span>
+                        <td><span class="badge bg-<?php echo $stock_class; ?>"><?php echo $stock_status; ?></span></td>
+                        <td><i class="fas fa-chevron-down"></i></td>
+                    </tr>
+                    <tr>
+                        <td colspan="8" class="p-0" style="border:0;">
+                            <div id="batches-for-spec-<?php echo $spec['spec_id']; ?>" class="collapse">
+                                <div class="batch-details-container p-3">
+                                    <h6 class="text-primary"><i class="fas fa-boxes"></i> Batches for <?php echo htmlspecialchars($spec['specification_name']); ?></h6>
+                                    <?php if (!empty($spec_batches)): ?>
+                                    <table class="table table-sm table-bordered">
+                                        <thead class="table-light">
+                                            <tr>
+                                                <th>Batch #</th>
+                                                <th>Qty Remaining</th>
+                                                <th>Unit Cost</th>
+                                                <th>Purchase Date</th>
+                                                <th>Expiration Date</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            <?php foreach ($spec_batches as $batch): ?>
+                                            <tr class="<?php echo ($batch['expiration_date'] && $batch['expiration_date'] < date('Y-m-d')) ? 'table-danger' : ''; ?>">
+                                                <td><?php echo $batch['batch_no']; ?></td>
+                                                <td><?php echo $batch['quantity_remaining']; ?></td>
+                                                <td><?php echo formatCurrency($batch['unit_cost']); ?></td>
+                                                <td><?php echo formatDate($batch['purchase_date']); ?></td>
+                                                <td><?php echo $batch['expiration_date'] ? formatDate($batch['expiration_date']) : 'N/A'; ?></td>
+                                            </tr>
+                                            <?php endforeach; ?>
+                                        </tbody>
+                                    </table>
+                                    <?php else: ?>
+                                    <p class="text-center text-muted">No batches with stock found for this specification.</p>
+                                    <?php endif; ?>
+                                </div>
+                            </div>
                         </td>
                     </tr>
                     <?php endforeach; ?>
@@ -362,33 +399,16 @@ foreach ($specifications as $spec) {
 .bg-gradient-primary {
     background: linear-gradient(135deg, #667eea 0%, #764ba2 100%) !important;
 }
-
-.badge {
-    font-size: 0.8em;
-    padding: 0.5em 0.75em;
+.spec-row {
+    cursor: pointer;
 }
-
-.alert {
-    border-radius: 10px;
-    border: none;
+.spec-row .fa-chevron-down {
+    transition: transform 0.3s ease;
 }
-
-.card {
-    border: none;
-    box-shadow: 0 0.125rem 0.25rem rgba(0, 0, 0, 0.075);
-    transition: all 0.3s ease;
+.spec-row[aria-expanded="true"] .fa-chevron-down {
+    transform: rotate(180deg);
 }
-
-.card:hover {
-    box-shadow: 0 0.5rem 1rem rgba(0, 0, 0, 0.15);
+.batch-details-container {
+    background-color: #f8f9fa;
 }
-
-.text-success { color: #28a745 !important; }
-.text-warning { color: #ffc107 !important; }
-.text-danger { color: #dc3545 !important; }
-.text-info { color: #17a2b8 !important; }
-.text-primary { color: #007bff !important; }
 </style>
-</document>
-
-<?php require_once 'includes/footer.php'; ?>
